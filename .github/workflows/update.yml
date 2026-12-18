@@ -4,7 +4,7 @@ name: 更新 TVBox 订阅源
 # 也支持在 Actions 页面手动点 "Run workflow" 立即刷新
 on:
   schedule:
-    - cron: '0 0,12 * * *'
+    - cron: '0 2 * * *'
   workflow_dispatch:
 
 # 允许 GITHUB_TOKEN 推送回仓库
