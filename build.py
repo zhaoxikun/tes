@@ -15,6 +15,7 @@ import argparse
 import base64
 import concurrent.futures as cf
 import json
+import re
 import subprocess
 import sys
 import time
@@ -40,20 +41,28 @@ def clean_json_text(raw: str) -> str:
     return s
 
 
+def normalize_url(url: str) -> str:
+    """规范化 URL：中文域名转 punycode，中文路径/参数做百分号编码。"""
+    try:
+        p = urllib.parse.urlsplit(url)
+        host = p.netloc
+        if p.hostname and any(ord(c) > 127 for c in p.hostname):
+            port = f":{p.port}" if p.port else ""
+            host = p.hostname.encode("idna").decode("ascii") + port
+        path = urllib.parse.quote(p.path, safe="/%:@&=+$,;~()-_.!")
+        query = urllib.parse.quote(p.query, safe="=&%:?/+$,;~()-_.!*")
+        frag = urllib.parse.quote(p.fragment, safe="")
+        return urllib.parse.urlunsplit((p.scheme, host, path, query, frag))
+    except Exception:
+        return url
+
+
 def http_get(url: str, timeout: int, retries: int = 1):
     """返回 (status, text)。失败抛异常由调用方处理。"""
     if url.startswith("file://"):  # 便于本地自测
         with open(urllib.parse.unquote(url[7:]), "r", encoding="utf-8") as f:
             return 200, f.read()
-    # 中文域名转 punycode（urllib 不自动做 IDNA 编码）
-    try:
-        parts = urllib.parse.urlsplit(url)
-        if parts.hostname and any(ord(c) > 127 for c in parts.hostname):
-            host = parts.hostname.encode("idna").decode("ascii")
-            port = f":{parts.port}" if parts.port else ""
-            url = urllib.parse.urlunsplit((parts.scheme, host + port, parts.path, parts.query, parts.fragment))
-    except Exception:
-        pass
+    url = normalize_url(url)
     last = None
     for i in range(retries + 1):
         try:
@@ -71,8 +80,45 @@ def http_get(url: str, timeout: int, retries: int = 1):
     raise last
 
 
+def http_post_json(url: str, payload: dict, timeout: int):
+    """POST 一个 JSON，返回响应文本。用于「解密型订阅」接口。"""
+    url = normalize_url(url)
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body,
+                                 headers={"User-Agent": UA, "Content-Type": "application/json"},
+                                 method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode(r.headers.get_content_charset() or "utf-8", "ignore")
+
+
+def try_api_decode(url: str, cfg: dict):
+    """落地页型订阅兜底：向同域 api/decode.php POST 解密，返回配置 dict 或 None。"""
+    p = urllib.parse.urlsplit(url)
+    base = f"{p.scheme}://{p.netloc}"
+    # 候选路径：站点根目录下的 api/decode.php（嗷呜这类站点的通用做法）
+    for ep in (base + "/api/decode.php",):
+        try:
+            outer = json.loads(http_post_json(ep, {"url": url}, cfg["timeout"]))
+            data = outer.get("data")
+            if isinstance(data, str):
+                data = json.loads(data)
+            if isinstance(data, dict) and data.get("sites"):
+                log(f"  ✓ 解密成功 {url} ({ep}) sites={len(data['sites'])}")
+                return data
+        except Exception:
+            continue
+    return None
+
+
+def strip_json_comments(s: str) -> str:
+    """去掉 // 整行注释（有些订阅 JSON 混了 JS 注释）。"""
+    lines = [l for l in s.splitlines() if not l.lstrip().startswith("//")]
+    return "\n".join(lines)
+
+
 def decode_subscribe(text: str):
-    """兼容 base64 加密订阅：形如 YmFzZTY0**xxx 或 base64**xxx。"""
+    """兼容 base64 加密订阅：YmFzZTY0**xxx / base64**xxx，
+    以及「披着图片外衣的纯 base64」(in.bmp 这类)、内嵌 // 注释的 JSON。"""
     s = clean_json_text(text)
     if "**" in s and s.split("**", 1)[0].lower().replace("base64", "") in ("", "ymfzztyl"):
         s = s.split("**", 1)[1]
@@ -80,12 +126,51 @@ def decode_subscribe(text: str):
             s = base64.b64decode(s).decode("utf-8", "ignore")
         except Exception:
             pass
-    return s
+    # 非 JSON 开头：尝试从文本里提取最长 base64 段并解码（in.bmp 这类）
+    if not s.startswith("{"):
+        m = re.search(r"[A-Za-z0-9+/=]{200,}", s)
+        if m:
+            try:
+                raw = m.group(0)
+                decoded = base64.b64decode(raw + "=" * (-len(raw) % 4)).decode("utf-8", "ignore")
+                if decoded.lstrip().startswith("{"):
+                    s = decoded
+            except Exception:
+                pass
+    return strip_json_comments(s)
 
 
-def fetch_subscribe(url: str, depth: int, cfg: dict, seen: set):
+def extract_candidate_urls(html: str, page_url: str):
+    """从导航页提取候选订阅地址。优先「复制按钮」里的地址（data-clipboard-text /
+    data-url），这些才是订阅接口；href 外链多为广告/资源站，仅当没有复制按钮时才用。
+    排除非 http 链接、页面自身与明显非订阅的域名，去重保序。"""
+    def collect(attr_pattern):
+        raw = re.findall(attr_pattern, html, re.I)
+        out, page_norm = [], normalize_url(page_url).rstrip("/")
+        for u in raw:
+            u = u.strip()
+            if not u.startswith(("http://", "https://")):
+                continue
+            if normalize_url(u).rstrip("/") == page_norm:
+                continue
+            if u not in out:
+                out.append(u)
+        return out
+
+    copy_urls = collect(r'data-(?:clipboard-text|url|api|link)\s*=\s*["\']([^"\']+)["\']')
+    if copy_urls:
+        return copy_urls
+    # 没有复制按钮时，退回 href，但过滤掉明显的非订阅站
+    skip = ("pan.", ".aff.php", "kstore.htm", "github.com", "googletagmanager",
+            "gimg", "baidu.com", "cctv.com", "adzhp", "xiaomark", "shop.")
+    return [u for u in collect(r'href\s*=\s*["\']([^"\']+)["\']')
+            if not any(s in u for s in skip)]
+
+
+def fetch_subscribe(url: str, depth: int, cfg: dict, seen: set, shallow: bool = False):
     """拉一份订阅，返回完整配置 dict（含 sites/lives/spider 等所有顶层字段）。
-    递归展开「多仓订阅」，深层字段不覆盖浅层（先到先得）。"""
+    递归展开「多仓订阅」，深层字段不覆盖浅层（先到先得）。
+    shallow=True 时不再做导航页发现/解密，只接受直接的 JSON/base64（用于导航页候选）。"""
     if url in seen or depth > cfg["max_depth"]:
         return {}
     seen.add(url)
@@ -94,7 +179,29 @@ def fetch_subscribe(url: str, depth: int, cfg: dict, seen: set):
         if status >= 400 or not text.strip():
             log(f"  ! 拉取失败 [{status}] {url}")
             return {}
-        data = json.loads(decode_subscribe(text))
+        try:
+            data = json.loads(decode_subscribe(text))
+        except Exception:
+            data = None
+            is_html = text.lstrip().lower().startswith(("<!doctype", "<html"))
+            if is_html:
+                # ① 解密型落地页（嗷呜这类）
+                if cfg.get("try_decode", True):
+                    data = try_api_decode(url, cfg)
+                # ② 导航页：从复制按钮里发现真实订阅地址，浅抓取（不再层层展开）
+                if data is None and cfg.get("nav_discover", True) and not shallow:
+                    cands = extract_candidate_urls(text, url)
+                    log(f"  导航页 {url} -> 发现 {len(cands)} 个候选，逐个尝试")
+                    merged = {}
+                    for c in cands:
+                        for k, v in fetch_subscribe(c, depth + 1, cfg, seen, shallow=True).items():
+                            merge_bundle(merged, {k: v})
+                    if merged.get("sites"):
+                        log(f"  ✓ 导航页发现订阅 {url} sites={len(merged['sites'])}")
+                        data = merged
+            if data is None:
+                log(f"  ! 解析失败（非 JSON / 无可用订阅）{url}")
+                return {}
     except Exception as e:
         log(f"  ! 解析失败 {url} ({type(e).__name__})")
         return {}
@@ -270,6 +377,11 @@ def build(cfg: dict, no_check: bool, out_path: str):
 
 
 def push(path: str, branch: str, message: str):
+    # 内容无变化时不产生空提交，避免云端日志误报失败
+    st = subprocess.run(["git", "status", "--porcelain"], text=True, capture_output=True)
+    if not st.stdout.strip():
+        log("配置无变化，跳过提交")
+        return True
     for cmd in (["git", "add", path],
                 ["git", "commit", "-m", message],
                 ["git", "push", "origin", branch]):

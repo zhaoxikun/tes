@@ -1,7 +1,9 @@
 {
-  "_说明": "TVBox 订阅源配置。upstreams=上游订阅地址(可填多个)；custom=你自己手动维护、优先级最高的源；options=构建参数。改完运行 python3 build.py 即可生成 config.json。",
+  "_说明": "TVBox 订阅源配置。upstreams=上游订阅地址(可填多个)；custom=你自己手动维护、优先级最高的源；options=构建参数。改完运行 python3 build.py 即可生成 config.json。 支持「解密型订阅」(如嗷呜这类落地页地址，自动调 api/decode.php 解密)。 导航页(如饭太硬.cc/tv)会自动从复制按钮里发现真实订阅地址，无需手动填具体接口。",
   "upstreams": [
-    "https://cdn.jsdelivr.net/gh/tushen6/Tomorrow@master/lmw.json"
+    "https://cdn.jsdelivr.net/gh/tushen6/Tomorrow@master/lmw.json",
+    "http://www.嗷呜.cc/tv",
+    "https://www.饭太硬.cc/tv"
   ],
   "custom": {
     "sites": [
@@ -27,7 +29,9 @@
     "dedup_by": "api",
     "sort_by": "none",
     "order": [],
-    "drop_names": ["自定义源示例"]
+    "drop_names": [
+      "自定义源示例"
+    ]
   },
   "output": "config.json",
   "branch": "dev",
