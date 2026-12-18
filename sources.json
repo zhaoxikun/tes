@@ -1,0 +1,35 @@
+{
+  "_说明": "TVBox 订阅源配置。upstreams=上游订阅地址(可填多个)；custom=你自己手动维护、优先级最高的源；options=构建参数。改完运行 python3 build.py 即可生成 config.json。",
+  "upstreams": [
+    "https://cdn.jsdelivr.net/gh/tushen6/Tomorrow@master/lmw.json"
+  ],
+  "custom": {
+    "sites": [
+      {
+        "key": "my_custom_01",
+        "name": "自定义源示例",
+        "api": "https://example.com/api.php/provide/vod/",
+        "type": 1,
+        "searchable": 1,
+        "quickSearch": 1,
+        "filterable": 1
+      }
+    ],
+    "lives": [],
+    "rules": []
+  },
+  "options": {
+    "timeout": 6,
+    "workers": 16,
+    "max_depth": 2,
+    "check": "json",
+    "live_check": "off",
+    "dedup_by": "api",
+    "sort_by": "none",
+    "order": [],
+    "drop_names": ["自定义源示例"]
+  },
+  "output": "config.json",
+  "branch": "dev",
+  "commit_message": "chore: 更新 TVBox 订阅源"
+}
