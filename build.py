@@ -14,6 +14,7 @@
 import argparse
 import base64
 import concurrent.futures as cf
+import hashlib
 import json
 import re
 import subprocess
@@ -140,6 +141,51 @@ def decode_subscribe(text: str):
     return strip_json_comments(s)
 
 
+def jar_name(spider: str) -> str:
+    """由 spider 地址生成稳定的短名，同一地址始终得到同一名字。"""
+    h = hashlib.md5(spider.encode("utf-8")).hexdigest()[:8]
+    return f"jar_{h}"
+
+
+def bind_sites_to_spider(data: dict, source_url: str = ""):
+    """给叶子配置里的 csp_ 站点打上所属 spider 标记，并记录 jar 地址。
+    多源合并后每个站点知道自己该用哪个 jar，避免只有一个 spider 导致部分源失效。
+    相对路径 jar（./x.jar）按源 URL 补全为绝对地址，否则合并后必然 404。"""
+    spider = str(data.get("spider", "")).strip()
+    if not spider:
+        return
+    # 处理 spider 数组（源本身已是多jar）——取第一个的地址作为该源代表
+    if spider.startswith("["):
+        try:
+            arr = json.loads(spider)
+            if isinstance(arr, list) and arr:
+                spider = str(arr[0].get("v", spider))
+        except Exception:
+            pass
+    # 分离出路径与 ;md5;... 后缀，只对路径部分做 URL 补全
+    parts = spider.split(";")
+    path = parts[0]
+    suffix = ";".join(parts[1:])
+    if path.startswith("./") or (path and not path.startswith(("http://", "https://"))):
+        if source_url:
+            base = urllib.parse.urljoin(source_url, "./")
+            path = urllib.parse.urljoin(base, path.lstrip("./"))
+            spider = ";".join([path] + ([suffix] if suffix else []))
+    name = jar_name(spider)
+    sites = data.get("sites")
+    if not isinstance(sites, list):
+        return
+    has_csp = False
+    for s in sites:
+        if isinstance(s, dict) and str(s.get("api", "")).startswith("csp_"):
+            s["spider"] = name  # 该站点绑定到此 jar
+            has_csp = True
+    if has_csp:
+        jars = data.setdefault("_spider_jars", {})
+        if isinstance(jars, dict):
+            jars.setdefault(name, spider)
+
+
 def extract_candidate_urls(html: str, page_url: str):
     """从导航页提取候选订阅地址。优先「复制按钮」里的地址（data-clipboard-text /
     data-url），这些才是订阅接口；href 外链多为广告/资源站，仅当没有复制按钮时才用。
@@ -222,16 +268,34 @@ def fetch_subscribe(url: str, depth: int, cfg: dict, seen: set, shallow: bool = 
         log(f"  ! 无法识别的结构 {url}")
         return {}
     data = {k: v for k, v in data.items() if not k.startswith("_")}
-    log(f"  ✓ {url} -> sites={len(data.get('sites', []))} lives={len(data.get('lives', []))}")
+    if cfg.get("options", {}).get("multi_spider", True):
+        bind_sites_to_spider(data, url)
+    log(f"  ✓ {url} -> sites={len(data.get('sites', []))} lives={len(data.get('lives', []))}"
+        f" spider={jar_name(str(data.get('spider','')))[:12] if data.get('spider') else '无'}")
     return data
 
 
+def fp(item):
+    """dict 列表项的内容指纹，用于通用去重（不依赖具体字段）。"""
+    return json.dumps(item, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
 def merge_bundle(dst: dict, src: dict):
-    """把 src 合并进 dst：列表拼接，标量字段先到先得。"""
+    """把 src 合并进 dst：列表去重拼接、dict 合并、标量先到先得。"""
     for k, v in src.items():
         if isinstance(v, list):
             dst.setdefault(k, [])
-            dst[k] += [x for x in v if isinstance(x, dict)]
+            existing = {fp(x) for x in dst[k] if isinstance(x, dict)}
+            for x in v:
+                if not isinstance(x, dict):
+                    continue
+                f = fp(x)
+                if f not in existing:
+                    existing.add(f)
+                    dst[k].append(x)
+        elif isinstance(v, dict) and isinstance(dst.get(k), dict):
+            for dk, dv in v.items():
+                dst[k].setdefault(dk, dv)  # 如 _spider_jars 合并
         elif k not in dst or dst[k] in (None, "", [], {}):
             dst[k] = v
 
@@ -342,6 +406,28 @@ def build(cfg: dict, no_check: bool, out_path: str):
     lives = dedup(lives, "url" if lives and "url" in lives[0] else "name")
     log(f"去重后 sites={len(sites)}(-{before - len(sites)}) lives={len(lives)}")
 
+    # 配置类列表也去重（多个源各带一份 doh/parses/rules 导致重复）
+    # 按 name / url / host 等标识字段去重，兼容 ips 顺序不同的情况
+    cfg_list_keys = {
+        "doh": ("name",), "parses": ("name", "url"),
+        "rules": ("name", "hosts"), "headers": ("host",),
+        "ads": ("name", "url"), "hosts": ("name", "host"),
+    }
+    for key, fields in cfg_list_keys.items():
+        lst = bundle.get(key)
+        if not isinstance(lst, list) or len(lst) < 2:
+            continue
+        seen2, kept2 = set(), []
+        for it in lst:
+            marker = tuple(str(it.get(f, "")) for f in fields) if isinstance(it, dict) else fp(it)
+            if marker in seen2:
+                continue
+            seen2.add(marker)
+            kept2.append(it)
+        if len(kept2) != len(lst):
+            log(f"  {key} 去重 {len(lst)} -> {len(kept2)}")
+            bundle[key] = kept2
+
     if check_mode != "off":
         log(f"并发测活 sites（模式={check_mode}, 线程={opt.get('workers', 12)}）…")
         with cf.ThreadPoolExecutor(max_workers=opt.get("workers", 12)) as ex:
@@ -368,11 +454,37 @@ def build(cfg: dict, no_check: bool, out_path: str):
 
     bundle["sites"] = sites
     bundle["lives"] = lives
+
+    # 多 spider 处理：把各源的 jar 输出成内核认识的多 Jar 数组，站点已绑定各自的 n
+    jars = bundle.pop("_spider_jars", {})
+    if opt.get("multi_spider", True) and len(jars) > 1:
+        # 统计每个 jar 绑定的站点数，最多的设为 default（兜底未标记的站）
+        counts = {}
+        for s in sites:
+            n = s.get("spider")
+            if n:
+                counts[n] = counts.get(n, 0) + 1
+        default_name = max(counts, key=counts.get) if counts else next(iter(jars))
+        arr = []
+        if default_name in jars:
+            arr.append({"n": "default", "v": jars[default_name]})  # 兜底：未标记的站用默认 jar
+        for n, url in jars.items():
+            arr.append({"n": n, "v": url})  # 每个 jar 都保留原名，站点标记才能对上
+        bundle["spider"] = arr
+        log(f"多 Spider：{len(jars)} 个 jar，默认={default_name}({counts.get(default_name,0)}站) "
+            f"各jar站点={counts}")
+    elif jars:
+        # 只有一个 jar：保持传统字符串格式，去掉站点上的 spider 标记以兼容老内核
+        bundle["spider"] = next(iter(jars.values()))
+        for s in sites:
+            s.pop("spider", None)
+
     bundle["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(bundle, f, ensure_ascii=False, indent=2)
+    spider_desc = f"{len(jars)}个jar" if jars else "无"
     log(f"已生成 {out_path}：sites={len(sites)} lives={len(lives)} "
-        f"spider={'有' if bundle.get('spider') else '无'} 顶层字段={len(bundle)}")
+        f"spider={spider_desc} 顶层字段={len(bundle)}")
     return out_path
 
 

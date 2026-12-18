@@ -26,6 +26,7 @@
     "max_depth": 2,
     "check": "json",
     "live_check": "off",
+    "multi_spider": true,
     "dedup_by": "api",
     "sort_by": "none",
     "order": [],
