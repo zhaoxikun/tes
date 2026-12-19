@@ -27,6 +27,7 @@
     "check": "json",
     "live_check": "off",
     "multi_spider": true,
+    "spider_mode": "jar",
     "dedup_by": "api",
     "sort_by": "none",
     "order": [],

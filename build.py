@@ -147,14 +147,9 @@ def jar_name(spider: str) -> str:
     return f"jar_{h}"
 
 
-def bind_sites_to_spider(data: dict, source_url: str = ""):
-    """给叶子配置里的 csp_ 站点打上所属 spider 标记，并记录 jar 地址。
-    多源合并后每个站点知道自己该用哪个 jar，避免只有一个 spider 导致部分源失效。
-    相对路径 jar（./x.jar）按源 URL 补全为绝对地址，否则合并后必然 404。"""
-    spider = str(data.get("spider", "")).strip()
-    if not spider:
-        return
-    # 处理 spider 数组（源本身已是多jar）——取第一个的地址作为该源代表
+def normalize_spider(spider: str, source_url: str = "") -> str:
+    """规范化 spider 地址：数组取第一个、相对路径补全为绝对 URL。"""
+    spider = str(spider or "").strip()
     if spider.startswith("["):
         try:
             arr = json.loads(spider)
@@ -162,7 +157,6 @@ def bind_sites_to_spider(data: dict, source_url: str = ""):
                 spider = str(arr[0].get("v", spider))
         except Exception:
             pass
-    # 分离出路径与 ;md5;... 后缀，只对路径部分做 URL 补全
     parts = spider.split(";")
     path = parts[0]
     suffix = ";".join(parts[1:])
@@ -171,6 +165,17 @@ def bind_sites_to_spider(data: dict, source_url: str = ""):
             base = urllib.parse.urljoin(source_url, "./")
             path = urllib.parse.urljoin(base, path.lstrip("./"))
             spider = ";".join([path] + ([suffix] if suffix else []))
+    return spider
+
+
+def bind_sites_to_spider(data: dict, source_url: str = "", mode: str = "jar"):
+    """给叶子配置里的 csp_ 站点绑定所属 spider，并记录 jar 地址。
+    mode='jar'  : CatTV/FongMi 新内核——站点自带 jar 字段指向自己的 jar 地址（推荐）
+    mode='array': 老方案——站点打 spider 短名标记，全局 spider 用数组（部分内核支持）
+    相对路径 jar（./x.jar）按源 URL 补全为绝对地址，否则合并后必然 404。"""
+    spider = normalize_spider(data.get("spider", ""), source_url)
+    if not spider:
+        return
     name = jar_name(spider)
     sites = data.get("sites")
     if not isinstance(sites, list):
@@ -178,7 +183,10 @@ def bind_sites_to_spider(data: dict, source_url: str = ""):
     has_csp = False
     for s in sites:
         if isinstance(s, dict) and str(s.get("api", "")).startswith("csp_"):
-            s["spider"] = name  # 该站点绑定到此 jar
+            if mode == "jar":
+                s["jar"] = spider       # CatTV：站点用 jar 字段直接指向 jar 地址
+            else:
+                s["spider"] = name      # 老方案：短名标记
             has_csp = True
     if has_csp:
         jars = data.setdefault("_spider_jars", {})
@@ -268,8 +276,9 @@ def fetch_subscribe(url: str, depth: int, cfg: dict, seen: set, shallow: bool = 
         log(f"  ! 无法识别的结构 {url}")
         return {}
     data = {k: v for k, v in data.items() if not k.startswith("_")}
-    if cfg.get("options", {}).get("multi_spider", True):
-        bind_sites_to_spider(data, url)
+    _opt = cfg.get("options", {})
+    if _opt.get("multi_spider", True):
+        bind_sites_to_spider(data, url, mode=_opt.get("spider_mode", "jar"))
     log(f"  ✓ {url} -> sites={len(data.get('sites', []))} lives={len(data.get('lives', []))}"
         f" spider={jar_name(str(data.get('spider','')))[:12] if data.get('spider') else '无'}")
     return data
@@ -455,10 +464,28 @@ def build(cfg: dict, no_check: bool, out_path: str):
     bundle["sites"] = sites
     bundle["lives"] = lives
 
-    # 多 spider 处理：把各源的 jar 输出成内核认识的多 Jar 数组，站点已绑定各自的 n
+    # 多 spider 处理
     jars = bundle.pop("_spider_jars", {})
-    if opt.get("multi_spider", True) and len(jars) > 1:
-        # 统计每个 jar 绑定的站点数，最多的设为 default（兜底未标记的站）
+    spider_mode = opt.get("spider_mode", "jar")
+    if not opt.get("multi_spider", True):
+        # 关闭：退回单 spider，清掉所有站点级绑定，兼容老内核
+        bundle["spider"] = next(iter(jars.values())) if jars else bundle.get("spider", "")
+        for s in sites:
+            s.pop("spider", None)
+            s.pop("jar", None)
+    elif jars and spider_mode == "jar":
+        # CatTV/FongMi 新内核：每个站点用自己的 jar 字段指向对应 jar；全局 spider 取站点最多的那个兜底
+        counts = {}
+        for s in sites:
+            j = s.get("jar")
+            if j:
+                counts[j] = counts.get(j, 0) + 1
+        default_jar = max(counts, key=counts.get) if counts else next(iter(jars.values()))
+        bundle["spider"] = default_jar
+        log(f"多 Spider(jar模式)：{len(jars)} 个 jar，全局兜底={default_jar[:60]}({counts.get(default_jar,0)}站) "
+            f"站点级jar绑定={sum(1 for s in sites if s.get('jar'))}个")
+    elif opt.get("multi_spider", True) and len(jars) > 1:
+        # 老方案 array：全局 spider 用数组，站点打 spider 短名标记
         counts = {}
         for s in sites:
             n = s.get("spider")
@@ -467,17 +494,17 @@ def build(cfg: dict, no_check: bool, out_path: str):
         default_name = max(counts, key=counts.get) if counts else next(iter(jars))
         arr = []
         if default_name in jars:
-            arr.append({"n": "default", "v": jars[default_name]})  # 兜底：未标记的站用默认 jar
+            arr.append({"n": "default", "v": jars[default_name]})
         for n, url in jars.items():
-            arr.append({"n": n, "v": url})  # 每个 jar 都保留原名，站点标记才能对上
+            arr.append({"n": n, "v": url})
         bundle["spider"] = arr
-        log(f"多 Spider：{len(jars)} 个 jar，默认={default_name}({counts.get(default_name,0)}站) "
-            f"各jar站点={counts}")
+        log(f"多 Spider(array模式)：{len(jars)} 个 jar，默认={default_name}({counts.get(default_name,0)}站)")
     elif jars:
-        # 只有一个 jar：保持传统字符串格式，去掉站点上的 spider 标记以兼容老内核
+        # 只有一个 jar：传统字符串格式，清掉站点级绑定
         bundle["spider"] = next(iter(jars.values()))
         for s in sites:
             s.pop("spider", None)
+            s.pop("jar", None)
 
     bundle["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
     with open(out_path, "w", encoding="utf-8") as f:
